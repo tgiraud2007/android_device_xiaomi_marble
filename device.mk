@@ -45,6 +45,12 @@ PRODUCT_PRODUCT_PROPERTIES += \
 # Light
 $(call soong_config_set,xiaomi_sm8450_sensor_notifier,extension_lib,//device/xiaomi/marble:libsensor-notifier-ext-light)
 
+# Lineage Health
+$(call soong_config_set,lineage_health,fast_charge_node,/sys/class/qcom-battery/charge_thermal_limit)
+$(call soong_config_set,lineage_health,fast_charge_value_none,11)
+$(call soong_config_set,lineage_health,fast_charge_value_fast_charge,8)
+$(call soong_config_set,lineage_health,fast_charge_value_super_fast_charge,0)
+
 # Overlay
 PRODUCT_PACKAGES += \
     ApertureResMarble \
