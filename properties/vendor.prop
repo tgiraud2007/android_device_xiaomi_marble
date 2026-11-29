@@ -7,8 +7,9 @@ vendor.display.idle_time=0
 
 # Display (Cape values: init.qti.display_boot.sh has no case for Ukee, soc_id 591)
 vendor.display.disable_cwb_idle_fallback=1
+vendor.display.disable_system_load_check=1
 vendor.display.enable_allow_idle_fallback=1
-vendor.display.enable_perf_hint_large_comp_cycle=1
+vendor.display.enable_perf_hint_large_comp_cycle=0
 vendor.display.enable_posted_start_dyn=2
 vendor.display.enable_qsync_idle=1
 vendor.display.enable_rotator_ui=1
