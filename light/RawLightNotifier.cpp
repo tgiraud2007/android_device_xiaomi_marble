@@ -57,6 +57,9 @@ constexpr float kRawChangeMinCounts = 15.0f;
 constexpr float kRawChangeRel = 0.03f;
 constexpr float kBigChangeMinCounts = 100.0f;
 constexpr float kBigChangeRel = 0.20f;
+// A raw ALS sample still integrates panel light emitted shortly before it was
+// delivered; hold the previous peak DBV briefly when dimming to avoid bounce.
+constexpr int64_t kDimHoldNs = 150000000LL;
 
 constexpr int kNumCwbSlots = 2;
 constexpr auto kCwbTimeout = std::chrono::milliseconds(150);
@@ -75,6 +78,12 @@ using aidl::vendor::qti::hardware::display::config::TUIEventType;
 using android::hardware::Return;
 using android::hardware::Void;
 using android::hardware::sensors::V1_0::Event;
+
+int64_t steadyNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+}
 
 class RawLightSensorCallback : public IEventQueueCallback {
   public:
@@ -423,8 +432,46 @@ RawLightNotifier::RawLightNotifier(sp<ISensorManager> manager) : SensorNotifier(
 }
 
 RawLightNotifier::~RawLightNotifier() {
+    mPanelActive.store(false, std::memory_order_release);
     deactivate();
     sendBrightness(0);
+}
+
+void RawLightNotifier::pruneDbvHistoryLocked(int64_t nowNs) {
+    while (!mDbvHistory.empty() && (nowNs - mDbvHistory.front().endNs) > kDimHoldNs) {
+        mDbvHistory.pop_front();
+    }
+}
+
+void RawLightNotifier::setCurrentDbv(int dbv) {
+    if (dbv < 0) dbv = 0;
+    std::lock_guard<std::mutex> lock(mDbvMutex);
+    const int prev = mCurrentDbv.exchange(dbv, std::memory_order_acq_rel);
+    if (dbv == 0) {
+        mDbvHistory.clear();
+        return;
+    }
+    const int64_t nowNs = steadyNowNs();
+    pruneDbvHistoryLocked(nowNs);
+    if (prev > dbv) {
+        mDbvHistory.push_back({nowNs, prev});
+    } else if (dbv > prev) {
+        while (!mDbvHistory.empty() && mDbvHistory.back().dbv <= dbv) {
+            mDbvHistory.pop_back();
+        }
+    }
+}
+
+int RawLightNotifier::peakDbv(int64_t sampleNs) {
+    std::lock_guard<std::mutex> lock(mDbvMutex);
+    pruneDbvHistoryLocked(sampleNs);
+    int peak = mCurrentDbv.load(std::memory_order_acquire);
+    for (const auto& entry : mDbvHistory) {
+        if ((sampleNs - entry.endNs) <= kDimHoldNs && entry.dbv > peak) {
+            peak = entry.dbv;
+        }
+    }
+    return peak;
 }
 
 void RawLightNotifier::sendBrightness(int dbv) {
@@ -442,8 +489,9 @@ void RawLightNotifier::sendBrightness(int dbv) {
     msg.notifyTypeFloat = static_cast<float>(BRIGHTNESS);
     msg.value = static_cast<float>(dbv);
 
-    SscCalApiWrapper::getInstance().processMsg(&msg);
-    mLastSentDbv = dbv;
+    if (SscCalApiWrapper::getInstance().processMsg(&msg)) {
+        mLastSentDbv = dbv;
+    }
 }
 
 void RawLightNotifier::sendReportedLux(float lux) {
@@ -463,14 +511,13 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4]) {
     if (!mPanelActive.load(std::memory_order_acquire)) {
         return;
     }
-    int dbv = mCurrentDbv.load(std::memory_order_acquire);
+
+    const int64_t nowNs = steadyNowNs();
+    int dbv = peakDbv(nowNs);
     if (dbv <= 0) {
         return;
     }
 
-    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                  std::chrono::steady_clock::now().time_since_epoch())
-                                  .count();
     int64_t lastNs = mLastEventTimeNs.load(std::memory_order_relaxed);
     if (lastNs != 0 && (nowNs - lastNs) < kFastEventIntervalNs) {
         return;
@@ -480,7 +527,7 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4]) {
     }
 
     bool needCwb = false;
-    bool needSettleOnly = false;
+    bool isSettleCapture = false;
     bool needFallbackOnly = false;
     float r = 0.0f, g = 0.0f, b = 0.0f;
     bool hasCwb = false;
@@ -507,13 +554,15 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4]) {
         }
 
         const int64_t sinceCwbNs = (mLastCwbTimeNs != 0) ? (nowNs - mLastCwbTimeNs) : INT64_MAX;
+        const int64_t sinceFallbackNs =
+                (mLastFallbackTimeNs != 0) ? (nowNs - mLastFallbackTimeNs) : INT64_MAX;
         const bool cwbBackoffActive = (mHasLastCwb && !mLastCwbValid);
         if (cwbBackoffActive) {
-            // While CWB is unavailable (DRM L1 / screen cast), strictly rate-limit CWB retries
-            // to 0.5 Hz and keep lux updated with conservative bleed estimation on changes.
+            // While CWB is unavailable (DRM L1 / screen cast), rate-limit CWB retries
+            // to 0.5 Hz and throttle fallback updates to 2 Hz.
             if (sinceCwbNs >= kFailedCwbRetryNs) {
                 needCwb = true;
-            } else if (dbvChanged || (rawChanged && (bigChange || sinceCwbNs >= kNormalCwbIntervalNs))) {
+            } else if ((dbvChanged || rawChanged) && sinceFallbackNs >= kNormalCwbIntervalNs) {
                 needFallbackOnly = true;
             }
         } else if (!mHasLastCwb || dbvChanged) {
@@ -521,15 +570,14 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4]) {
         } else if (rawChanged && (bigChange || sinceCwbNs >= kNormalCwbIntervalNs)) {
             needCwb = true;
         } else if (!rawChanged && mSettleSamples > 0) {
-            needSettleOnly = true;
-            hasCwb = mLastCwbValid;
-            r = mLastCwbRgb[0];
-            g = mLastCwbRgb[1];
-            b = mLastCwbRgb[2];
+            // Confirm with one fresh CWB capture to settle the 3-sample median filter
+            // without replaying a potentially phase-mismatched cached RGB sample.
+            needCwb = true;
+            isSettleCapture = true;
         }
     }
 
-    if (!needCwb && !needSettleOnly && !needFallbackOnly) {
+    if (!needCwb && !needFallbackOnly) {
         return;
     }
 
@@ -537,11 +585,8 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4]) {
         hasCwb = mCwb && mCwb->captureLinearRgb(&r, &g, &b);
 
         // Re-check panel state after CWB wait in case display turned off mid-capture.
-        if (!mPanelActive.load(std::memory_order_acquire)) {
-            return;
-        }
-        dbv = mCurrentDbv.load(std::memory_order_acquire);
-        if (dbv <= 0) {
+        if (!mPanelActive.load(std::memory_order_acquire) ||
+            mCurrentDbv.load(std::memory_order_acquire) <= 0) {
             return;
         }
     }
@@ -559,33 +604,42 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4]) {
                 mLastCwbRaw[c] = raw[c];
             }
             if (hasCwb) {
-                mLastCwbRgb[0] = r;
-                mLastCwbRgb[1] = g;
-                mLastCwbRgb[2] = b;
-                mSettleSamples = 2;
+                mSettleSamples = isSettleCapture ? 0 : 1;
             } else {
-                mLastCwbRgb[0] = mLastCwbRgb[1] = mLastCwbRgb[2] = 0.0f;
                 mSettleSamples = 0;
+                mLastFallbackTimeNs = nowNs;
             }
         } else if (needFallbackOnly) {
             mLastCwbDbv = dbv;
+            mLastFallbackTimeNs = nowNs;
             for (int c = 0; c < 4; ++c) {
                 mLastCwbRaw[c] = raw[c];
             }
-        } else if (mSettleSamples > 0) {
-            --mSettleSamples;
         }
 
-        double bleed[4] = {0.0, 0.0, 0.0, 0.0};
+        float lux = 0.0f;
         if (hasCwb) {
+            double bleed[4] = {0.0, 0.0, 0.0, 0.0};
             mProcessor->estimateBleed(static_cast<float>(dbv), r, g, b, bleed);
+            lux = mProcessor->computeLux(raw, bleed);
+            mLastValidLux = lux;
+            mHasLastValidLux = true;
         } else {
-            // CWB unavailable (e.g. DRM L1 / cast): subtract conservative full-white bleed
-            // so OLED light leakage cannot spike auto-brightness in a dark room while real
-            // ambient light changes still pass through.
-            mProcessor->estimateBleed(static_cast<float>(dbv), 1.0f, 1.0f, 1.0f, bleed);
+            // CWB unavailable (e.g. DRM L1 / cast): true ambient lux lies in
+            // [computeLux(raw, whiteBleed), computeLux(raw, 0)]. Clamping the
+            // last valid lux into that interval avoids both dark-room spikes
+            // from bright UI and lit-room collapses from letterboxed black bars.
+            double whiteBleed[4] = {0.0, 0.0, 0.0, 0.0};
+            const double zeroBleed[4] = {0.0, 0.0, 0.0, 0.0};
+            mProcessor->estimateBleed(static_cast<float>(dbv), 1.0f, 1.0f, 1.0f, whiteBleed);
+            const float minLux = mProcessor->computeLux(raw, whiteBleed);
+            if (mHasLastValidLux) {
+                const float maxLux = std::max(minLux, mProcessor->computeLux(raw, zeroBleed));
+                lux = std::clamp(mLastValidLux, minLux, maxLux);
+            } else {
+                lux = minLux;
+            }
         }
-        float lux = mProcessor->computeLux(raw, bleed);
         shouldReport = mProcessor->filterAndCheckReport(lux, &reportLux);
     }
 
@@ -597,7 +651,7 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4]) {
 void RawLightNotifier::updateDisplayState(int powerState, int dbv) {
     const bool active = (powerState == kPanelPowerOn && dbv > 0);
     if (active) {
-        mCurrentDbv.store(dbv, std::memory_order_release);
+        setCurrentDbv(dbv);
         mPanelActive.store(true, std::memory_order_release);
         sendBrightness(dbv);
 
@@ -607,8 +661,11 @@ void RawLightNotifier::updateDisplayState(int powerState, int dbv) {
                 std::lock_guard<std::mutex> lock(mAlgoMutex);
                 mHasLastCwb = false;
                 mLastCwbValid = false;
+                mHasLastValidLux = false;
+                mLastValidLux = 0.0f;
                 mLastCwbDbv = -1;
                 mLastCwbTimeNs = 0;
+                mLastFallbackTimeNs = 0;
                 mSettleSamples = 0;
                 mProcessor->resetFilter();
             }
@@ -623,7 +680,7 @@ void RawLightNotifier::updateDisplayState(int powerState, int dbv) {
         // Screen OFF, AOD/DOZE, or zero DBV: stop raw sensor stream and tell SLPI
         // backlight=0 so it reverts to zero-wakeup island-mode hw_lux.
         mPanelActive.store(false, std::memory_order_release);
-        mCurrentDbv.store(0, std::memory_order_release);
+        setCurrentDbv(0);
 
         if (mSensorEnabled) {
             Result res = mQueue->disableSensor(mSensorHandle);
@@ -637,8 +694,11 @@ void RawLightNotifier::updateDisplayState(int powerState, int dbv) {
             std::lock_guard<std::mutex> lock(mAlgoMutex);
             mHasLastCwb = false;
             mLastCwbValid = false;
+            mHasLastValidLux = false;
+            mLastValidLux = 0.0f;
             mLastCwbDbv = -1;
             mLastCwbTimeNs = 0;
+            mLastFallbackTimeNs = 0;
             mSettleSamples = 0;
             mProcessor->resetFilter();
         }
@@ -682,10 +742,13 @@ void RawLightNotifier::notify() {
     updateDisplayState(powerState, dbv);
 
     while (mActive) {
-        int rc = poll(pollfds, 2, -1);
+        int rc = poll(pollfds, 2, 500);
         if (rc < 0) {
             if (errno == EINTR) continue;
             PLOG(ERROR) << "failed to poll display sysfs nodes";
+            continue;
+        }
+        if (rc == 0) {
             continue;
         }
 
