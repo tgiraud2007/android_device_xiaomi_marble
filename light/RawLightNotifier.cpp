@@ -322,14 +322,37 @@ class RawLightNotifier::CwbCapture {
                 oldCb->detach();
             }
 
-            std::lock_guard<std::mutex> lock(slot.mutex);
-            if (slot.inFlight && slot.timedOut) {
-                slot.callback = ndk::SharedRefBase::make<SlotCallback>(&slot);
-                slot.inFlight = false;
-                slot.completed = false;
-                slot.timedOut = false;
-                slot.timedOutAt = std::chrono::steady_clock::time_point{};
-                slot.error = -1;
+            // Allocate a fresh buffer so we never race on an AHardwareBuffer that
+            // composer/DPU DMA may still complete into late.
+            AHardwareBuffer* freshAhb = allocateSlotBuffer();
+            AHardwareBuffer* staleAhb = nullptr;
+            bool needRealloc = false;
+
+            {
+                std::lock_guard<std::mutex> lock(slot.mutex);
+                if (slot.inFlight && slot.timedOut) {
+                    staleAhb = slot.ahb;
+                    slot.ahb = freshAhb;
+                    freshAhb = nullptr;
+                    slot.callback = ndk::SharedRefBase::make<SlotCallback>(&slot);
+                    slot.inFlight = false;
+                    slot.completed = false;
+                    slot.timedOut = false;
+                    slot.timedOutAt = std::chrono::steady_clock::time_point{};
+                    slot.error = -1;
+                    needRealloc = (slot.ahb == nullptr);
+                }
+            }
+
+            if (needRealloc) {
+                std::lock_guard<std::mutex> allocLock(mAllocMutex);
+                mBuffersAllocated = false;
+            }
+            if (staleAhb) {
+                AHardwareBuffer_release(staleAhb);
+            }
+            if (freshAhb) {
+                AHardwareBuffer_release(freshAhb);
             }
         }
     }
@@ -367,12 +390,7 @@ class RawLightNotifier::CwbCapture {
         reclaimTimedOutSlots(/*forceAll=*/true);
     }
 
-    bool ensureBuffersAllocated() {
-        std::lock_guard<std::mutex> lock(mAllocMutex);
-        if (mBuffersAllocated) {
-            return true;
-        }
-
+    AHardwareBuffer* allocateSlotBuffer() const {
         const auto& roi = mProcessor.roi();
         AHardwareBuffer_Desc desc{};
         desc.width = static_cast<uint32_t>(roi.width());
@@ -382,12 +400,28 @@ class RawLightNotifier::CwbCapture {
         desc.usage =
                 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
 
+        AHardwareBuffer* ahb = nullptr;
+        int rc = AHardwareBuffer_allocate(&desc, &ahb);
+        if (rc != 0 || !ahb) {
+            LOG(ERROR) << "AHardwareBuffer_allocate(" << desc.width << "x" << desc.height
+                       << ") failed: " << rc;
+            return nullptr;
+        }
+        return ahb;
+    }
+
+    bool ensureBuffersAllocated() {
+        std::lock_guard<std::mutex> lock(mAllocMutex);
+        if (mBuffersAllocated) {
+            return true;
+        }
+
+        const auto& roi = mProcessor.roi();
         for (auto& slot : mSlots) {
+            std::lock_guard<std::mutex> slotLock(slot.mutex);
             if (!slot.ahb) {
-                int rc = AHardwareBuffer_allocate(&desc, &slot.ahb);
-                if (rc != 0 || !slot.ahb) {
-                    LOG(ERROR) << "AHardwareBuffer_allocate(" << desc.width << "x" << desc.height
-                               << ") failed: " << rc;
+                slot.ahb = allocateSlotBuffer();
+                if (!slot.ahb) {
                     return false;
                 }
             }
@@ -397,9 +431,9 @@ class RawLightNotifier::CwbCapture {
         }
 
         mBuffersAllocated = true;
-        LOG(INFO) << "allocated " << kNumCwbSlots << " CWB ROI buffers (" << desc.width << "x"
-                  << desc.height << " @ [" << roi.left << "," << roi.top << "," << roi.right << ","
-                  << roi.bottom << "])";
+        LOG(INFO) << "allocated " << kNumCwbSlots << " CWB ROI buffers (" << roi.width() << "x"
+                  << roi.height() << " @ [" << roi.left << "," << roi.top << "," << roi.right
+                  << "," << roi.bottom << "])";
         return true;
     }
 
@@ -636,6 +670,7 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4]) {
             if (mHasLastValidLux) {
                 const float maxLux = std::max(minLux, mProcessor->computeLux(raw, zeroBleed));
                 lux = std::clamp(mLastValidLux, minLux, maxLux);
+                mLastValidLux = lux;
             } else {
                 lux = minLux;
             }
