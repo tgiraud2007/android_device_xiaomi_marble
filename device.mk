@@ -53,7 +53,6 @@ $(call soong_config_set,lineage_health,fast_charge_value_super_fast_charge,0)
 
 # Overlay
 PRODUCT_PACKAGES += \
-    ApertureResMarble \
     FrameworksResMarble \
     NfcResMarble \
     SettingsProviderResMarble \
@@ -76,6 +75,10 @@ PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/properties/build_CN.prop:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/odm/etc/build_CN.prop \
     $(LOCAL_PATH)/properties/build_GL.prop:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/odm/etc/build_GL.prop \
     $(LOCAL_PATH)/properties/build_IN.prop:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/odm/etc/build_IN.prop
+
+# Precompile Settings in speed mode for instant cold launch
+PRODUCT_DEXPREOPT_SPEED_APPS += \
+    Settings
 
 # Vibrator
 $(call soong_config_set,qti_vibrator,effect_lib,//device/xiaomi/marble:libqtivibratoreffect.marble)

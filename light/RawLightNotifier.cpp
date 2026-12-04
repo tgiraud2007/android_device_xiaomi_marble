@@ -547,15 +547,16 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4]) {
     }
 
     const int64_t nowNs = steadyNowNs();
+    int64_t lastNs = mLastEventTimeNs.load(std::memory_order_relaxed);
+    if (lastNs != 0 && (nowNs - lastNs) < kFastEventIntervalNs) {
+        return;
+    }
+
     int dbv = peakDbv(nowNs);
     if (dbv <= 0) {
         return;
     }
 
-    int64_t lastNs = mLastEventTimeNs.load(std::memory_order_relaxed);
-    if (lastNs != 0 && (nowNs - lastNs) < kFastEventIntervalNs) {
-        return;
-    }
     if (!mLastEventTimeNs.compare_exchange_strong(lastNs, nowNs, std::memory_order_acq_rel)) {
         return;
     }
@@ -761,10 +762,13 @@ void RawLightNotifier::notify() {
         return;
     }
 
-    struct pollfd pollfds[2] = {
+    const int wakeFd = stopFd();
+    struct pollfd pollfds[3] = {
             {.fd = powerFd.get(), .events = POLLERR | POLLPRI, .revents = 0},
             {.fd = dbvFd.get(), .events = POLLERR | POLLPRI, .revents = 0},
+            {.fd = wakeFd, .events = POLLIN, .revents = 0},
     };
+    const nfds_t nfds = (wakeFd >= 0) ? 3 : 2;
 
     int powerState = -1;
     int dbv = 0;
@@ -777,11 +781,14 @@ void RawLightNotifier::notify() {
     updateDisplayState(powerState, dbv);
 
     while (mActive) {
-        int rc = poll(pollfds, 2, 500);
+        int rc = poll(pollfds, nfds, wakeFd >= 0 ? -1 : 500);
         if (rc < 0) {
             if (errno == EINTR) continue;
             PLOG(ERROR) << "failed to poll display sysfs nodes";
             continue;
+        }
+        if (wakeFd >= 0 && (pollfds[2].revents & POLLIN)) {
+            break;
         }
         if (rc == 0) {
             continue;

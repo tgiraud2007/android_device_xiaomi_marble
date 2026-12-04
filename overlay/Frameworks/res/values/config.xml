@@ -175,8 +175,8 @@
          array. The brightness values must be non-negative and non-decreasing. This must be
          overridden in platform specific overlays -->
     <array name="config_autoBrightnessDisplayValuesNits">
-        <item>3.1</item>
-        <item>4.2</item>
+        <item>1.4</item>
+        <item>2.8</item>
         <item>6.5</item>
         <item>13.0</item>
         <item>21.0</item>
@@ -310,8 +310,4 @@
          @see https://www.w3.org/TR/SVG/paths.html#PathData
          -->
     <string name="config_mainBuiltInDisplayCutout" translatable="false">M 0,0 H -28 V 94 H 28 V 0 H 0 Z</string>
-
-    <!-- Whether device implements proximity sensor based checks to prevent
-         accidental unlocks when the screen is off. -->
-    <bool name="config_proximityCheckOnFpsUnlock">true</bool>
 </resources>
