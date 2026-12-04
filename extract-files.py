@@ -43,6 +43,9 @@ snpe_cxxabi_symbols = [
     '__cxa_begin_catch',
     '__cxa_end_catch',
     '__cxa_bad_cast',
+    '__cxa_call_unexpected',
+    '__cxa_demangle',
+    '__cxa_get_exception_ptr',
     '_ZSt17current_exceptionv',
     '_ZSt17rethrow_exceptionSt13exception_ptr',
     '_ZSt18uncaught_exceptionv',
@@ -100,11 +103,39 @@ blob_fixups: blob_fixups_user_type = {
         rb'\[%s\] openat: %s xiaomi_sysfs_fd,failed:\[fingerdown\]',
         b'[%s] openat: xiaomi_sysfs_fd,failed:[fingerdown]\x00\x00\x00',
     ),
-    'vendor/lib64/libSNPE.so': blob_fixup()
+    (
+        'vendor/lib64/libSNPE.so',
+        'vendor/lib64/libcamera_scene.so',
+        'vendor/lib64/libceres.so',
+        'vendor/lib64/libmialgo_ai_vision.so',
+        'vendor/lib64/libmialgo_ellc.so',
+        'vendor/lib64/libmialgo_snsc.so',
+        'vendor/lib64/librelight_only.so',
+        'vendor/lib64/libsupermoon.so',
+        'vendor/lib64/libvideofilter_only.so',
+    ): blob_fixup()
         .call(rename_snpe_cxxabi_symbols, need_tmp_dir=False)
         .add_needed('libsnpe_cxxabi_shim.so'),
     'vendor/etc/libnfc-nxp.conf': blob_fixup()
-        .regex_replace('DEVICE_HOST_WHITE_LIST', 'DEVICE_HOST_ALLOW_LIST'),
+        .regex_replace('DEVICE_HOST_WHITE_LIST', 'DEVICE_HOST_ALLOW_LIST')
+        .regex_replace(r'(NXPLOG_[A-Z]+_LOGLEVEL)=0x03', r'\1=0x01')
+        .regex_replace('NFC_DEBUG_ENABLED=1', 'NFC_DEBUG_ENABLED=0'),
+    # Silence batterysecret's 1.5 s klog_write spam (0x5018) and fix its double
+    # close(w19) (0x50c8; keep branch-specific close at 0x50d8/0x5304).
+    'vendor/bin/batterysecret': blob_fixup()
+        .sig_replace(
+            '60 00 80 52 ba 02 00 94 e8 d2 5f 39 28 06 00 36',
+            '60 00 80 52 1f 20 03 d5 e8 d2 5f 39 28 06 00 36',
+        )
+        .sig_replace(
+            'e0 03 13 2a f4 02 00 94 a8 02 14 2a a8 10 00 34',
+            'e0 03 13 2a 1f 20 03 d5 a8 02 14 2a a8 10 00 34',
+        ),
+    'vendor/etc/thermald-devices.conf': blob_fixup()
+        .regex_replace(
+            r'\n#(?:hbm|wireless charge|thermal_max_brightness|thermal_reverse_limit|powersave)\n\[[^\]]*\]\n',
+            '\n',
+        ),
     (
         'vendor/etc/displayconfig/display_id_4630946370515662722.xml',
         'vendor/etc/displayconfig/display_id_4630946480857061762.xml',
@@ -112,6 +143,14 @@ blob_fixups: blob_fixups_user_type = {
         .regex_replace(
             r'(<screenBrightnessMap>\n        <point>\n            <value>)0\.000854597(</value>)',
             r'\g<1>0.00075\2',
+        )
+        .regex_replace(
+            r'<timeWindowSecs>0</timeWindowSecs>\n(\s*)<timeMaxSecs>0</timeMaxSecs>\n(\s*)<timeMinSecs>0</timeMinSecs>',
+            r'<timeWindowSecs>1800</timeWindowSecs>\n\1<timeMaxSecs>600</timeMaxSecs>\n\2<timeMinSecs>60</timeMinSecs>',
+        )
+        .regex_replace(
+            r'<allowInLowPowerMode>true</allowInLowPowerMode>',
+            r'<allowInLowPowerMode>false</allowInLowPowerMode>',
         )
         .regex_replace(
             r'(</highBrightnessMode>\n)(    <ambientLightHorizonLong>)',
@@ -208,17 +247,38 @@ blob_fixups: blob_fixups_user_type = {
             'f7 03 00 2a 00 20 80 52 f5 03 02 2a f6 03 01 2a',
             'f7 03 00 2a 00 a6 81 52 f5 03 02 2a f6 03 01 2a',
         ),
+    'vendor/lib64/libmis_plugin_vidhance.so': blob_fixup()
+        .sig_replace(
+            '5f a0 00 94 00 20 80 52 51 a0 00 94 e1 03 19 aa',
+            '5f a0 00 94 00 a6 81 52 51 a0 00 94 e1 03 19 aa',
+        )
+        .sig_replace(
+            'b7 6a 00 94 00 20 80 52 a9 6a 00 94 48 ff ff b0',
+            'b7 6a 00 94 00 a6 81 52 a9 6a 00 94 48 ff ff b0',
+        )
+        .sig_replace(
+            'fa 03 00 2a 00 20 80 52 d0 68 00 94 e1 03 15 aa',
+            'fa 03 00 2a 00 a6 81 52 d0 68 00 94 e1 03 15 aa',
+        ),
     (
         'vendor/lib64/libTrueSight.so',
-        'vendor/lib64/libalLDC.so',
         'vendor/lib64/libalhLDC.so',
     ): blob_fixup()
-    .clear_symbol_version('AHardwareBuffer_allocate')
-    .clear_symbol_version('AHardwareBuffer_describe')
-    .clear_symbol_version('AHardwareBuffer_lock')
-    .clear_symbol_version('AHardwareBuffer_lockPlanes')
-    .clear_symbol_version('AHardwareBuffer_release')
-    .clear_symbol_version('AHardwareBuffer_unlock'),
+        .clear_symbol_version('AHardwareBuffer_allocate')
+        .clear_symbol_version('AHardwareBuffer_describe')
+        .clear_symbol_version('AHardwareBuffer_lock')
+        .clear_symbol_version('AHardwareBuffer_lockPlanes')
+        .clear_symbol_version('AHardwareBuffer_release')
+        .clear_symbol_version('AHardwareBuffer_unlock'),
+    'vendor/lib64/libalLDC.so': blob_fixup()
+        .clear_symbol_version('AHardwareBuffer_allocate')
+        .clear_symbol_version('AHardwareBuffer_describe')
+        .clear_symbol_version('AHardwareBuffer_lock')
+        .clear_symbol_version('AHardwareBuffer_lockPlanes')
+        .clear_symbol_version('AHardwareBuffer_release')
+        .clear_symbol_version('AHardwareBuffer_unlock')
+        .call(rename_snpe_cxxabi_symbols, need_tmp_dir=False)
+        .add_needed('libsnpe_cxxabi_shim.so'),
 }
 
 module = ExtractUtilsModule(

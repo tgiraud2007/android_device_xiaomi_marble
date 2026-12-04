@@ -2177,6 +2177,7 @@
         <ctl name="HPHR_RDAC Switch" value="1" />
         <ctl name="RX_HPH_PWR_MODE" value="LOHIFI" />
         <ctl name="RX HPH Mode" value="CLS_AB" />
+        <ctl name="RX_HPH HD2 Mode" value="ON" />
     </path>
 
     <path name="headphones-and-haptics">
