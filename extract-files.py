@@ -131,6 +131,8 @@ blob_fixups: blob_fixups_user_type = {
             'e0 03 13 2a f4 02 00 94 a8 02 14 2a a8 10 00 34',
             'e0 03 13 2a 1f 20 03 d5 a8 02 14 2a a8 10 00 34',
         ),
+    'vendor/etc/init/hw/init.batterysecret.rc': blob_fixup()
+        .regex_replace('group system system wakelock', 'group system system usb wakelock'),
     'vendor/etc/thermald-devices.conf': blob_fixup()
         .regex_replace(
             r'\n#(?:hbm|wireless charge|thermal_max_brightness|thermal_reverse_limit|powersave)\n\[[^\]]*\]\n',
