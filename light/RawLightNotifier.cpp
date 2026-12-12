@@ -564,7 +564,7 @@ void RawLightNotifier::sendBrightness(int dbv) {
     msg.notifyTypeFloat = static_cast<float>(BRIGHTNESS);
     msg.value = static_cast<float>(dbv);
 
-    if (SscCalApiWrapper::getInstance().processMsg(&msg)) {
+    if (SscCalApiWrapper::getInstance().processMsg(&msg) == 0) {
         mLastSentDbv = dbv;
     }
 }
