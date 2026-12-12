@@ -153,6 +153,10 @@ blob_fixups: blob_fixups_user_type = {
             r'<allowInLowPowerMode>false</allowInLowPowerMode>',
         )
         .regex_replace(
+            r'<minimumHdrPercentOfScreen>0</minimumHdrPercentOfScreen>',
+            r'<minimumHdrPercentOfScreen>0.2</minimumHdrPercentOfScreen>',
+        )
+        .regex_replace(
             r'(</highBrightnessMode>\n)(    <ambientLightHorizonLong>)',
             r'\1'
             r'    <screenBrightnessRampFastDecrease>0.7047244</screenBrightnessRampFastDecrease>\n'
@@ -209,6 +213,21 @@ blob_fixups: blob_fixups_user_type = {
             r'            </point>\n'
             r'        </luxToMinimumNitsMap>\n'
             r'    </evenDimmer>\n'
+            r'\2',
+        )
+        .regex_replace(
+            r'(<ambientLightHorizonShort>1000</ambientLightHorizonShort>\n)(    <evenDimmer enabled="true">)',
+            r'\1'
+            r'    <ambientBrightnessChangeThresholds>\n'
+            r'        <brighteningThresholds>\n'
+            r'            <minimum>2</minimum>\n'
+            r'        </brighteningThresholds>\n'
+            r'    </ambientBrightnessChangeThresholds>\n'
+            r'    <ambientBrightnessChangeThresholdsIdle>\n'
+            r'        <brighteningThresholds>\n'
+            r'            <minimum>2</minimum>\n'
+            r'        </brighteningThresholds>\n'
+            r'    </ambientBrightnessChangeThresholdsIdle>\n'
             r'\2',
         ),
     'vendor/lib64/libssccalapi@2.0.so': blob_fixup()
