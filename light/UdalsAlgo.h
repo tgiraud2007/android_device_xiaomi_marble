@@ -33,10 +33,14 @@ struct UdalsConfig {
     int centerY = 51;
     int radii[3] = {18, 34, 47};
     double channelCoef[5] = {424.993, 8.712, -5.631, 5.99, -10.11};
+    double channelScale[4] = {1.0, 1.0, 1.0, 1.0};  // Per-unit factory C, R, G, B gain
     std::vector<CalibrationPoint> lutW;
     std::vector<CalibrationPoint> lutR;
     std::vector<CalibrationPoint> lutG;
     std::vector<CalibrationPoint> lutB;
+    // Optional per-unit factory white-screen bleed calibration (ver_w != 0).
+    // Used as a per-channel scale ratio caliLutW(dbv) / lutW(dbv), matching stock.
+    std::vector<CalibrationPoint> caliLutW;
 
     RoiRect computeCwbRoi(int panelWidth = 1080, int panelHeight = 2400) const;
 };
@@ -44,6 +48,11 @@ struct UdalsConfig {
 // Loads the "Als" section (cwbInfo, panel_Info_cali_ori for sns_tcs3701,
 // channel_coef) from lightSensorConfig.json. Returns true on success.
 bool loadUdalsConfig(const std::string& path, UdalsConfig* out);
+
+// Loads optional per-unit factory calibration (panel_Info_cali.data_w when
+// ver_w != "0" and channel_scale.scale_data) from lightSensorCali.json.
+// Returns true if either calibration table or channel scales were loaded.
+bool loadUdalsCalibration(const std::string& path, UdalsConfig* cfg);
 
 // Populates built-in fallback marble calibration if JSON is unavailable.
 UdalsConfig makeFallbackMarbleConfig();
@@ -55,7 +64,7 @@ class UdalsProcessor {
 
     const RoiRect& roi() const { return mRoi; }
     const UdalsConfig& config() const { return mConfig; }
-    size_t samplePixelCount() const { return mSamples.size(); }
+    size_t samplePixelCount() const { return mSamplePixelCount; }
 
     // Samples linear (gamma 2.2 decoded) weighted average RGB in [0, 1]^3
     // from an RGBA_8888 ROI buffer whose (0, 0) maps to (roi.left, roi.top).
@@ -77,10 +86,14 @@ class UdalsProcessor {
     bool filterAndCheckReport(float rawLux, float* outLux);
 
   private:
-    struct SamplePixel {
-        int16_t x;
-        int16_t y;
-        float weight;
+    struct SampleBlock {
+        int16_t x0;
+        int16_t y0;
+        int8_t w;
+        int8_t h;
+        float wR;
+        float wG;
+        float wB;
     };
 
     static void interpolateLut(const std::vector<CalibrationPoint>& lut, float dbv,
@@ -89,8 +102,11 @@ class UdalsProcessor {
     UdalsConfig mConfig;
     RoiRect mRoi;
     std::array<float, 256> mGammaLut{};
-    std::vector<SamplePixel> mSamples;
-    double mTotalWeight = 0.0;
+    std::vector<SampleBlock> mBlocks;
+    size_t mSamplePixelCount = 0;
+    double mTotalWeightR = 0.0;
+    double mTotalWeightG = 0.0;
+    double mTotalWeightB = 0.0;
 
     float mWindow[3] = {0.0f, 0.0f, 0.0f};
     int mWindowCount = 0;

@@ -38,6 +38,7 @@ constexpr const char* kPanelPowerStatePath =
         "/sys/devices/platform/soc/soc:qcom,dsi-display-primary/panel_power_state";
 constexpr const char* kPanelDbvPath = "/sys/devices/platform/soc/soc:qcom,dsi-display-primary/dbv";
 constexpr const char* kLightConfigPath = "/vendor/etc/sensors/config/lightSensorConfig.json";
+constexpr const char* kLightCaliPath = "/mnt/vendor/persist/sensors/lightSensorCali.json";
 constexpr const char* kDisplayConfigService =
         "vendor.qti.hardware.display.config.IDisplayConfig/default";
 
@@ -68,12 +69,14 @@ constexpr float kRawChangeMinCounts = 15.0f;
 constexpr float kRawChangeRel = 0.03f;
 constexpr float kBigChangeMinCounts = 100.0f;
 constexpr float kBigChangeRel = 0.20f;
-// A raw ALS sample still integrates panel light emitted shortly before it was
-// delivered; hold the previous peak DBV briefly when dimming to avoid bounce,
-// and defer brightening-only CWB captures briefly until DBV settles.
-constexpr int64_t kDimHoldNs = 150000000LL;
-constexpr int64_t kRampSettleNs = 150000000LL;
-constexpr int64_t kMaxRampDeferNs = 450000000LL;
+// A raw TCS3701 sample integrates panel light emitted over the ~20 ms window
+// preceding its hardware timestamp; look up the DBV active 20 ms earlier in
+// CLOCK_BOOTTIME (matching stock citsensorservice), and briefly defer
+// brightening-only CWB captures while a ramp is in flight.
+constexpr int64_t kDbvIntegrationLagNs = 20000000LL;
+constexpr int64_t kDbvHistoryRetentionNs = 500000000LL;
+constexpr int64_t kRampSettleNs = 100000000LL;
+constexpr int64_t kMaxRampDeferNs = 300000000LL;
 
 constexpr int kNumCwbSlots = 2;
 constexpr auto kCwbTimeout = std::chrono::milliseconds(150);
@@ -480,6 +483,16 @@ RawLightNotifier::RawLightNotifier(sp<ISensorManager> manager) : SensorNotifier(
         cfg = marble_udals::makeFallbackMarbleConfig();
     }
 
+    if (marble_udals::loadUdalsCalibration(kLightCaliPath, &cfg)) {
+        LOG(INFO) << "loaded per-unit UDALS calibration from " << kLightCaliPath
+                  << " (caliPts=" << cfg.caliLutW.size() << " scale=" << cfg.channelScale[0] << ","
+                  << cfg.channelScale[1] << "," << cfg.channelScale[2] << "," << cfg.channelScale[3]
+                  << ")";
+    } else {
+        LOG(INFO) << "no per-unit UDALS calibration at " << kLightCaliPath
+                  << ", using golden config";
+    }
+
     mProcessor = std::make_unique<marble_udals::UdalsProcessor>(cfg);
     mCwb = std::make_unique<CwbCapture>(*mProcessor);
 
@@ -493,8 +506,9 @@ RawLightNotifier::~RawLightNotifier() {
     sendBrightness(0);
 }
 
-void RawLightNotifier::pruneDbvHistoryLocked(int64_t nowNs) {
-    while (!mDbvHistory.empty() && (nowNs - mDbvHistory.front().endNs) > kDimHoldNs) {
+void RawLightNotifier::pruneDbvHistoryLocked(int64_t nowBootNs) {
+    while (mDbvHistory.size() > 1 &&
+           (nowBootNs - mDbvHistory[1].tsBootNs) > kDbvHistoryRetentionNs) {
         mDbvHistory.pop_front();
     }
 }
@@ -508,30 +522,31 @@ void RawLightNotifier::setCurrentDbv(int dbv) {
         mLastDbvIncreaseNs.store(0, std::memory_order_release);
         return;
     }
-    const int64_t nowNs = steadyNowNs();
-    pruneDbvHistoryLocked(nowNs);
-    if (prev > dbv) {
-        mDbvHistory.push_back({nowNs, prev});
-    } else if (dbv > prev) {
-        if (prev > 0) {
-            mLastDbvIncreaseNs.store(nowNs, std::memory_order_release);
+    const int64_t nowBootNs = boottimeNowNs();
+    if (prev > 0 && dbv > prev) {
+        mLastDbvIncreaseNs.store(steadyNowNs(), std::memory_order_release);
+    }
+    if (nowBootNs > 0) {
+        if (mDbvHistory.empty() || mDbvHistory.back().dbv != dbv) {
+            mDbvHistory.push_back({nowBootNs, dbv});
         }
-        while (!mDbvHistory.empty() && mDbvHistory.back().dbv <= dbv) {
-            mDbvHistory.pop_back();
-        }
+        pruneDbvHistoryLocked(nowBootNs);
     }
 }
 
-int RawLightNotifier::peakDbv(int64_t sampleNs) {
+int RawLightNotifier::dbvAtSample(int64_t sampleBootNs) {
     std::lock_guard<std::mutex> lock(mDbvMutex);
-    pruneDbvHistoryLocked(sampleNs);
-    int peak = mCurrentDbv.load(std::memory_order_acquire);
-    for (const auto& entry : mDbvHistory) {
-        if ((sampleNs - entry.endNs) <= kDimHoldNs && entry.dbv > peak) {
-            peak = entry.dbv;
+    const int cur = mCurrentDbv.load(std::memory_order_acquire);
+    if (cur <= 0 || mDbvHistory.empty() || sampleBootNs <= 0) {
+        return cur;
+    }
+    const int64_t targetNs = sampleBootNs - kDbvIntegrationLagNs;
+    for (auto it = mDbvHistory.rbegin(); it != mDbvHistory.rend(); ++it) {
+        if (it->tsBootNs <= targetNs) {
+            return it->dbv;
         }
     }
-    return peak;
+    return mDbvHistory.front().dbv;
 }
 
 void RawLightNotifier::sendBrightness(int dbv) {
@@ -575,13 +590,11 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4], int64_t eventTime
         return;
     }
 
-    if (eventTimestampNs > 0) {
-        const int64_t bootNowNs = boottimeNowNs();
-        if (bootNowNs > 0) {
-            const int64_t ageNs = bootNowNs - eventTimestampNs;
-            if (ageNs > kMaxEventAgeNs && ageNs < kMaxStaleSkipAgeNs) {
-                return;
-            }
+    const int64_t bootNowNs = boottimeNowNs();
+    if (eventTimestampNs > 0 && bootNowNs > 0) {
+        const int64_t ageNs = bootNowNs - eventTimestampNs;
+        if (ageNs > kMaxEventAgeNs && ageNs < kMaxStaleSkipAgeNs) {
+            return;
         }
     }
 
@@ -591,7 +604,13 @@ void RawLightNotifier::handleRawLightEvent(const float raw[4], int64_t eventTime
         return;
     }
 
-    int dbv = peakDbv(nowNs);
+    const int64_t sampleBootNs =
+            (eventTimestampNs > 0 && bootNowNs > 0 &&
+             eventTimestampNs <= bootNowNs + kMaxEventAgeNs &&
+             (bootNowNs - eventTimestampNs) < kMaxStaleSkipAgeNs)
+                    ? eventTimestampNs
+                    : bootNowNs;
+    int dbv = dbvAtSample(sampleBootNs);
     if (dbv <= 0) {
         return;
     }

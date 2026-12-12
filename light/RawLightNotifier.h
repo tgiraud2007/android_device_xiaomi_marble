@@ -27,14 +27,14 @@ class RawLightNotifier : public SensorNotifier {
   private:
     class CwbCapture;
 
-    struct EndedDbv {
-        int64_t endNs;
+    struct DbvSample {
+        int64_t tsBootNs;
         int dbv;
     };
 
     void setCurrentDbv(int dbv);
-    int peakDbv(int64_t sampleNs);
-    void pruneDbvHistoryLocked(int64_t nowNs);
+    int dbvAtSample(int64_t sampleBootNs);
+    void pruneDbvHistoryLocked(int64_t nowBootNs);
     void updateDisplayState(int powerState, int dbv);
     void sendBrightness(int dbv);
     void sendReportedLux(float lux);
@@ -44,7 +44,7 @@ class RawLightNotifier : public SensorNotifier {
     std::mutex mAlgoMutex;
     std::mutex mSscMutex;
     std::mutex mDbvMutex;
-    std::deque<EndedDbv> mDbvHistory;
+    std::deque<DbvSample> mDbvHistory;
     std::atomic<bool> mPanelActive{false};
     std::atomic<int> mCurrentDbv{0};
     std::atomic<int64_t> mLastDbvIncreaseNs{0};
