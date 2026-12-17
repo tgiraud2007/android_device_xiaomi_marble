@@ -82,6 +82,9 @@ constexpr int kNumCwbSlots = 2;
 constexpr auto kCwbTimeout = std::chrono::milliseconds(150);
 constexpr auto kStaleSlotTimeout = std::chrono::seconds(5);
 constexpr auto kReconnectBackoff = std::chrono::seconds(2);
+// panel_power_state/dbv can notify on every frame of a brightness ramp; the
+// latest value is always re-read, so coalescing wake-ups loses nothing.
+constexpr auto kMinWakeInterval = std::chrono::milliseconds(16);
 
 using aidl::android::hardware::common::NativeHandle;
 using aidl::vendor::qti::hardware::display::config::Attributes;
@@ -922,6 +925,7 @@ void RawLightNotifier::notify() {
     }
     updateDisplayState(powerState, dbv);
 
+    std::chrono::steady_clock::time_point lastWake{};
     while (mActive) {
         int rc = poll(pollfds, nfds, wakeFd >= 0 ? -1 : 500);
         if (rc < 0) {
@@ -956,5 +960,6 @@ void RawLightNotifier::notify() {
             LOG(VERBOSE) << "display state changed: power=" << powerState << " dbv=" << dbv;
             updateDisplayState(powerState, dbv);
         }
+        throttleWakeup(&lastWake, kMinWakeInterval);
     }
 }
