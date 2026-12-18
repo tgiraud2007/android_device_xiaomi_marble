@@ -25,6 +25,7 @@ constexpr float kMaxDbv = 4095.0f;
 constexpr double kHbmDbvSpan = 2048.0;
 constexpr double kMinCaliRatio = 0.25;
 constexpr double kMaxCaliRatio = 2.5;
+constexpr double kMinCaliRefFraction = 0.02;
 constexpr double kMinChannelScale = 0.5;
 constexpr double kMaxChannelScale = 2.0;
 
@@ -584,6 +585,35 @@ UdalsProcessor::UdalsProcessor(const UdalsConfig& config, int panelWidth, int pa
             }
         }
     }
+
+    // Precompute the reliable DBV overlap for per-unit persist calibration.
+    // Very low DBV rows (e.g. DBV 10 in marble's factory table) are coarsely
+    // quantized in 5-count steps, so clamp the ratio lookup lower bound to the
+    // first reference row reaching at least 2% of peak counts per channel.
+    if (!mConfig.lutW.empty() && !mConfig.caliLutW.empty()) {
+        const float overlapMin =
+                std::max(mConfig.lutW.front().dbv, mConfig.caliLutW.front().dbv);
+        const float overlapMax =
+                std::min(mConfig.lutW.back().dbv, mConfig.caliLutW.back().dbv);
+        if (overlapMin <= overlapMax && overlapMax > 0.0f) {
+            mHasCalOverlap = true;
+            mCalMaxDbv = overlapMax;
+            for (int c = 0; c < 4; ++c) {
+                float refPeak = 0.0f;
+                for (const auto& pt : mConfig.lutW) {
+                    refPeak = std::max(refPeak, pt.ch[c]);
+                }
+                const float minReliableRef = refPeak * static_cast<float>(kMinCaliRefFraction);
+                for (const auto& pt : mConfig.lutW) {
+                    if (pt.dbv >= overlapMin && pt.dbv <= overlapMax && pt.ch[c] > 0.0f &&
+                        pt.ch[c] >= minReliableRef) {
+                        mCalMinDbv[c] = pt.dbv;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 bool UdalsProcessor::sampleRgbaBuffer(const uint8_t* data, uint32_t width, uint32_t height,
@@ -668,6 +698,13 @@ void UdalsProcessor::interpolateLut(const std::vector<CalibrationPoint>& lut, fl
     }
 }
 
+double UdalsProcessor::interpolateChannel(const std::vector<CalibrationPoint>& lut, float dbv,
+                                          int channel) {
+    double ch[4] = {0.0, 0.0, 0.0, 0.0};
+    interpolateLut(lut, dbv, ch);
+    return ch[channel];
+}
+
 void UdalsProcessor::estimateBleed(float dbv, float r, float g, float b, double outBleed[4]) const {
     if (dbv <= 0.0f || (r <= 0.0f && g <= 0.0f && b <= 0.0f)) {
         outBleed[0] = outBleed[1] = outBleed[2] = outBleed[3] = 0.0;
@@ -693,12 +730,16 @@ void UdalsProcessor::estimateBleed(float dbv, float r, float g, float b, double 
         outBleed[c] = w * lw[c] + rr * lr[c] + gg * lg[c] + bb * lb[c];
     }
 
-    if (!mConfig.caliLutW.empty()) {
-        double cw[4];
-        interpolateLut(mConfig.caliLutW, dbv, cw);
+    if (mHasCalOverlap) {
         for (int c = 0; c < 4; ++c) {
-            if (lw[c] > 1e-6 && cw[c] >= 0.0) {
-                const double ratio = std::clamp(cw[c] / lw[c], kMinCaliRatio, kMaxCaliRatio);
+            if (mCalMinDbv[c] < 0.0f) {
+                continue;
+            }
+            const float calDbv = std::clamp(dbv, mCalMinDbv[c], mCalMaxDbv);
+            const double refVal = interpolateChannel(mConfig.lutW, calDbv, c);
+            const double calVal = interpolateChannel(mConfig.caliLutW, calDbv, c);
+            if (refVal > 1e-6 && calVal >= 0.0) {
+                const double ratio = std::clamp(calVal / refVal, kMinCaliRatio, kMaxCaliRatio);
                 outBleed[c] *= ratio;
             }
         }

@@ -98,6 +98,8 @@ class UdalsProcessor {
 
     static void interpolateLut(const std::vector<CalibrationPoint>& lut, float dbv,
                                double outCh[4]);
+    static double interpolateChannel(const std::vector<CalibrationPoint>& lut, float dbv,
+                                     int channel);
 
     UdalsConfig mConfig;
     RoiRect mRoi;
@@ -107,6 +109,9 @@ class UdalsProcessor {
     double mTotalWeightR = 0.0;
     double mTotalWeightG = 0.0;
     double mTotalWeightB = 0.0;
+    bool mHasCalOverlap = false;
+    float mCalMaxDbv = 0.0f;
+    std::array<float, 4> mCalMinDbv{{-1.0f, -1.0f, -1.0f, -1.0f}};
 
     float mWindow[3] = {0.0f, 0.0f, 0.0f};
     int mWindowCount = 0;
