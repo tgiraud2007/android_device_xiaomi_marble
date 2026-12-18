@@ -18,7 +18,7 @@ namespace marble_udals {
 
 namespace {
 
-constexpr float kMaxLux = 90000.0f;
+constexpr float kMaxLux = 200000.0f;
 constexpr float kSaturationThreshold = 16774832.0f;
 constexpr double kLuxDivisor = 51200.0;
 constexpr float kMaxDbv = 4095.0f;
